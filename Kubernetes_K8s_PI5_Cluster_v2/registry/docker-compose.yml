@@ -1,0 +1,46 @@
+services:
+  registry:
+    image: registry:3
+    container_name: docker-registry
+    restart: always
+    ports:
+      - "5000:5000"
+    environment:
+      REGISTRY_STORAGE_FILESYSTEM_ROOTDIRECTORY: /var/lib/registry
+      # Needed for the UI's "delete image" button to actually work —
+      # registry:3 refuses DELETE requests unless this is set.
+      REGISTRY_STORAGE_DELETE_ENABLED: "true"
+    volumes:
+      - registry-data:/var/lib/registry
+
+  # CORS proxy in front of the registry (see registry-cors-proxy.conf).
+  # registry:3 sends no Access-Control-* headers, which breaks the
+  # browser-based UI. The UI points at this proxy on :5001; docker
+  # push/pull keep using the registry directly on :5000.
+  registry-cors-proxy:
+    image: nginx:alpine
+    container_name: registry-cors-proxy
+    restart: always
+    ports:
+      - "5001:5000"
+    volumes:
+      - ./registry-cors-proxy.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - registry
+
+  registry-ui:
+    image: joxit/docker-registry-ui:main
+    container_name: registry-ui
+    restart: always
+    ports:
+      - "80:80"
+    environment:
+      - REGISTRY_TITLE= Docker Registry
+      - REGISTRY_URL=http://192.168.86.104:5001
+      - DELETE_IMAGES=true
+      - SHOW_CATALOG_NB_TAGS=true
+    depends_on:
+      - registry-cors-proxy
+
+volumes:
+  registry-data:

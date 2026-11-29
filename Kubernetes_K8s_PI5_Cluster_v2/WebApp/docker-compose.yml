@@ -1,0 +1,56 @@
+# ---------------------------------------------------------------------------
+# docker-compose.yml — fully dynamic, driven by .env file
+#
+# Copy .env.example → .env and edit values there.
+# No service names, ports, or images are hardcoded in this file.
+# ---------------------------------------------------------------------------
+
+x-common: &common
+  image: ${REGISTRY:-docker.io}/${DOCKER_USER:-myuser}/${APP_NAME:-webapp}:${TAG:-latest}
+  restart: ${RESTART_POLICY:-unless-stopped}
+  env_file: .env
+  ports:
+    - "${HOST_PORT:-8080}:${CONTAINER_PORT:-80}"
+  healthcheck:
+    test: ["CMD", "wget", "-qO-", "http://localhost:${CONTAINER_PORT:-80}/"]
+    interval: 30s
+    timeout: 3s
+    retries: 3
+  deploy:
+    resources:
+      limits:
+        cpus: "${CPU_LIMIT:-0.5}"
+        memory: "${MEM_LIMIT:-256M}"
+      reservations:
+        cpus: "${CPU_RESERVATION:-0.1}"
+        memory: "${MEM_RESERVATION:-64M}"
+  logging:
+    driver: json-file
+    options:
+      max-size: "${LOG_MAX_SIZE:-5m}"
+      max-file: "${LOG_MAX_FILE:-3}"
+  labels:
+    - "traefik.enable=true"
+    - "traefik.http.routers.${APP_NAME:-webapp}.rule=Host(`${DOMAIN:-localhost}`)"
+    - "traefik.http.services.${APP_NAME:-webapp}.loadbalancer.server.port=${CONTAINER_PORT:-80}"
+
+services:
+  web:
+    <<: *common
+    build:
+      context: .
+      args:
+        IMAGE_NAME: ${APP_NAME:-webapp}
+        BUILD_NUMBER: ${BUILD_NUMBER:-manual}
+        BUILD_TIMESTAMP: ${BUILD_TIMESTAMP:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}
+        GIT_COMMIT: ${GIT_COMMIT:-unknown}
+        GIT_BRANCH: ${GIT_BRANCH:-main}
+    environment:
+      - APP_NAME=${APP_NAME:-webapp}
+      - CONTAINER_ENV=${CONTAINER_ENV:-production}
+    volumes:
+      - web-data:/var/log/nginx
+
+volumes:
+  web-data:
+    driver: local

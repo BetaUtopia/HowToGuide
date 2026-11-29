@@ -1,0 +1,343 @@
+// ---------------------------------------------------------------------------
+// Jenkinsfile — CI/CD pipeline for the webapp
+//
+// Dynamic / configurable (all come from Jenkins credentials or env):
+//   • GITHUB_REPO       — GitHub repo URL or owner/repo
+//   • GITHUB_BRANCH     — branch to build (default: main)
+//   • DOCKER_REGISTRY   — registry URL (default: 192.168.86.104:5000)
+//   • DOCKER_USER       — registry username (fallback)
+//   • DEPLOY_TARGET     — k8s (default) or docker (SSH + docker compose)
+//   • KUBE_CRED_ID      — Jenkins Credential ID ("Secret file" type: kubeconfig)
+//   • NAMESPACE         — target namespace (default: APP_NAME)
+//   • REPLICAS          — pod replica count (default: 1)
+//   • CONTAINER_HOST    — SSH host for the deploy target (docker target only)
+//   • SSH_CRED_ID       — Jenkins Credential ID for SSH deploy (docker target only)
+//
+// k8s deploy:
+//   • k8s/deployment.yaml + k8s/service.yaml are envsubst templates
+//     (agent needs `gettext-base` for envsubst)
+//   • runtime values (port, limits) are read from env.deploy in the repo
+//   • on deploy/rollout failure the previous good revision is rolled back
+//   • private registry: create a pull secret in the namespace and add
+//     imagePullSecrets: to k8s/deployment.yaml
+// ---------------------------------------------------------------------------
+
+// Config is written to `env` (not top-level `def` locals) so the helper methods
+// below (deployK8s / deployDocker) can see it. A top-level `def X` is a local of
+// the script's run() method and is NOT visible from other methods — referencing
+// one in a helper throws groovy.lang.MissingPropertyException ("No such property:
+// X for class: groovy.lang.Binding"). Env vars, in contrast, are visible in every
+// method, stage and step.
+env.GITHUB_REPO      = env.GITHUB_REPO      ?: 'myorg/myapp'
+env.GITHUB_BRANCH    = env.GITHUB_BRANCH    ?: 'main'
+// Registry *API* host:port for this deployment (override with DOCKER_REGISTRY).
+// NOTE: :5000 is the registry API — the web UI lives on :80 and must NOT be used.
+env.DOCKER_REGISTRY  = env.DOCKER_REGISTRY  ?: '192.168.86.104:5000'
+env.DOCKER_USER      = env.DOCKER_USER      ?: env.GITHUB_USER ?: 'myuser'
+env.APP_NAME         = env.APP_NAME         ?: 'webapp'
+env.NAMESPACE        = env.NAMESPACE        ?: env.APP_NAME
+env.REPLICAS         = env.REPLICAS         ?: '1'
+env.BUILD_CONTEXT    = env.BUILD_CONTEXT    ?: '.'
+env.DEPLOY_TARGET    = env.DEPLOY_TARGET    ?: 'k8s'
+env.KUBE_CRED_ID     = env.KUBE_CRED_ID     ?: 'kubeconfig'
+env.CONTAINER_HOST   = env.CONTAINER_HOST   ?: 'deploy-server'
+env.SSH_CRED_ID      = env.SSH_CRED_ID      ?: 'deploy-ssh'
+
+// ── helper: parse a KEY=VALUE file (env.deploy) into a map ──
+def readEnvFile(String path) {
+    def m = [:]
+    if (fileExists(path)) {
+        readFile(path).readLines().each { line ->
+            line = line.trim()
+            if (line && !line.startsWith('#') && line.contains('=')) {
+                def p = line.split('=', 2)
+                m[p[0].trim()] = p[1].trim()
+            }
+        }
+    }
+    return m
+}
+
+// ── helper: env.deploy with optional local override ──
+// env.deploy is tracked in git; env.deploy.local (gitignored) overrides any
+// keys it contains when present in the workspace.
+def readDeployConfig() {
+    def cfg   = readEnvFile('env.deploy')
+    def local = readEnvFile('env.deploy.local')
+    if (!local.isEmpty()) {
+        echo "Applying env.deploy.local overrides: ${local.keySet().sort().join(', ')}"
+    }
+    cfg.putAll(local)
+    return cfg
+}
+
+// ── helper: render a template by literal-substituting known ${PLACEHOLDERS} ──
+// Done in Groovy (String.replace is literal, not regex) so it needs no external
+// tool — the agent does not ship gettext-base / envsubst.
+def renderTemplate(String src, Map vars) {
+    def text = readFile(src)
+    vars.each { k, v -> text = text.replace('$' + '{' + k + '}', v) }
+    return text
+}
+
+// ── k8s deploy: render templates → apply → wait for rollout (auto-rollback) ──
+def deployK8s() {
+    def cfg  = readDeployConfig()
+    def port = cfg['CONTAINER_PORT'] ?: '80'
+    def cpu  = cfg['CPU_LIMIT']      ?: '0.5'
+    def mem  = cfg['MEM_LIMIT']      ?: '256M'
+    def svcType    = cfg['SERVICE_TYPE'] ?: 'NodePort'
+    // Build parameters (NODE_PORT / EXTERNAL_IP) win over env.deploy defaults
+    def nodePort   = env.NODE_PORT       ?: (cfg['NODE_PORT'] ?: '')
+    def externalIp = env.EXTERNAL_IP     ?: (cfg['EXTERNAL_IP'] ?: '')
+
+    // nodePort is only valid for NodePort/LoadBalancer services, so the line
+    // is left out of the rendered YAML for ClusterIP.
+    def nodePortLine = ((svcType == 'NodePort' || svcType == 'LoadBalancer') && nodePort) \
+        ? "      nodePort: ${nodePort}" : ''
+
+    // Render the templates in Groovy (literal replace) — no envsubst required.
+    def deploymentYaml = renderTemplate('k8s/deployment.yaml', [
+        APP_NAME: APP_NAME, NAMESPACE: NAMESPACE, IMAGE: env.FULL_IMAGE,
+        REPLICAS: REPLICAS, CONTAINER_PORT: port, CPU_LIMIT: cpu, MEM_LIMIT: mem
+    ])
+    def serviceYaml = renderTemplate('k8s/service.yaml', [
+        APP_NAME: APP_NAME, NAMESPACE: NAMESPACE, CONTAINER_PORT: port,
+        SERVICE_PORT: env.EXPOSE_PORT, SERVICE_TYPE: svcType, NODE_PORT_LINE: nodePortLine
+    ])
+
+    sh 'mkdir -p rendered'
+    writeFile file: 'rendered/deployment.yaml', text: deploymentYaml
+    writeFile file: 'rendered/service.yaml', text: serviceYaml
+
+    withCredentials([file(credentialsId: KUBE_CRED_ID, variable: 'KUBECONFIG')]) {
+        try {
+            sh """
+                export KUBECONFIG=\$KUBECONFIG
+
+                # Ensure the namespace exists
+                kubectl get namespace ${NAMESPACE} >/dev/null 2>&1 || kubectl create namespace ${NAMESPACE}
+
+                kubectl apply -f rendered/
+                kubectl -n ${NAMESPACE} rollout status deployment/${APP_NAME} --timeout=180s
+                kubectl -n ${NAMESPACE} get deployment,service
+
+                # Tell the operator where to open the app
+                if [ "${svcType}" = "NodePort" ] && [ -n "${externalIp}" ] && [ -n "${nodePort}" ]; then
+                    echo "App URL: http://${externalIp}:${nodePort}  (NodePort — works on any cluster node)"
+                fi
+            """
+        } catch (err) {
+            // Roll back to the last good revision (no-op on first-ever deploy)
+            sh """
+                export KUBECONFIG=\$KUBECONFIG
+                kubectl -n ${NAMESPACE} rollout undo deployment/${APP_NAME} || true
+            """
+            throw err
+        }
+    }
+}
+
+// ── docker deploy (legacy target): SSH + docker compose ──
+def deployDocker() {
+    def cfg      = readDeployConfig()
+    def envLines = cfg.collect { k, v -> "${k}=${v}" }.join('\n')
+
+    withCredentials([sshUserPrivateKey(credentialsId: SSH_CRED_ID, keyFileVariable: 'SSH_KEY')]) {
+        sh """
+            # Build the runtime .env locally, then copy compose file + env to the host
+            cat > .deploy.env <<'ENVEOF'
+${envLines}
+REGISTRY=${DOCKER_REGISTRY}
+DOCKER_USER=${DOCKER_USER}
+APP_NAME=${APP_NAME}
+TAG=${env.BUILD_NUMBER}
+BUILD_NUMBER=${env.BUILD_NUMBER}
+BUILD_TIMESTAMP=${env.BUILD_TIMESTAMP}
+GIT_COMMIT=${env.GIT_COMMIT}
+GIT_BRANCH=${env.GIT_BRANCH}
+# EXPOSE_PORT overrides the HOST_PORT inherited from env.deploy (last wins in .env)
+HOST_PORT=${env.EXPOSE_PORT}
+ENVEOF
+
+            ssh -o StrictHostKeyChecking=no -i \${SSH_KEY} deploy@${CONTAINER_HOST} \\
+                "mkdir -p ~/deploy/${APP_NAME}"
+            scp -o StrictHostKeyChecking=no -i \${SSH_KEY} \\
+                docker-compose.yml .deploy.env \\
+                deploy@${CONTAINER_HOST}:~/deploy/${APP_NAME}/
+
+            ssh -o StrictHostKeyChecking=no -i \${SSH_KEY} deploy@${CONTAINER_HOST} '
+                cd ~/deploy/${APP_NAME}
+                mv -f .deploy.env .env
+                docker pull ${env.FULL_IMAGE}
+                docker compose down || true
+                docker compose up -d
+                docker image prune -f
+                echo "DEPLOYED ${env.FULL_IMAGE} on ${CONTAINER_HOST}"
+            '
+        """
+    }
+}
+
+pipeline {
+    agent any
+
+    parameters {
+        string(name: 'EXPOSE_PORT', defaultValue: '80',
+               description: 'Port the app is exposed on (k8s Service port / docker host port). The container keeps serving on 80 internally.')
+        string(name: 'NODE_PORT', defaultValue: '30080',
+               description: 'External port the app is reachable on at every cluster node (k8s target): http://<node-ip>:NODE_PORT. Overrides env.deploy.')
+        string(name: 'EXTERNAL_IP', defaultValue: '192.168.86.100',
+               description: 'Cluster node IP used in the App URL printed after deploy (k8s target). Any node IP works. Overrides env.deploy.')
+    }
+
+    environment {
+        // EXPOSE_PORT is null when the build is triggered by SCM poll (params are
+        // only populated on 'Build with Parameters'), so fall back to the default.
+        EXPOSE_PORT        = "${params.EXPOSE_PORT ?: '80'}"
+        // Same null-on-poll caveat; empty here means "use the env.deploy default"
+        NODE_PORT          = "${params.NODE_PORT ?: ''}"
+        EXTERNAL_IP        = "${params.EXTERNAL_IP ?: ''}"
+
+        // Dynamic image reference — never hardcoded
+        IMAGE_TAG          = "${BUILD_NUMBER}"
+        FULL_IMAGE         = "${env.DOCKER_REGISTRY}/${env.DOCKER_USER}/${env.APP_NAME}:${IMAGE_TAG}"
+        LATEST_IMAGE       = "${env.DOCKER_REGISTRY}/${env.DOCKER_USER}/${env.APP_NAME}:latest"
+
+        // Timestamp for metadata
+        BUILD_TIMESTAMP    = sh(script: 'date -u +%Y-%m-%dT%H:%M:%SZ', returnStdout: true).trim()
+    }
+
+    options {
+        timeout(time: 30, unit: 'MINUTES')
+        buildDiscarder(logRotator(numToKeepStr: '20'))
+        timestamps()
+    }
+
+    triggers {
+        // Auto-trigger on push to the configured branch
+        pollSCM('H/5 * * * *')
+    }
+
+    stages {
+
+        stage('Checkout') {
+            steps {
+                checkout scm
+                script {
+                    env.GIT_COMMIT = sh(script: 'git rev-parse --short HEAD', returnStdout: true).trim()
+                    env.GIT_BRANCH = sh(script: 'git branch --show-current 2>/dev/null || echo detached', returnStdout: true).trim()
+                }
+            }
+        }
+
+        stage('Build Docker Image') {
+            steps {
+                sh """
+                    docker build \\
+                        --build-arg IMAGE_NAME=${APP_NAME} \\
+                        --build-arg BUILD_NUMBER=${BUILD_NUMBER} \\
+                        --build-arg BUILD_TIMESTAMP="${BUILD_TIMESTAMP}" \\
+                        --build-arg GIT_COMMIT=${env.GIT_COMMIT} \\
+                        --build-arg GIT_BRANCH=${env.GIT_BRANCH} \\
+                        -t ${FULL_IMAGE} \\
+                        -t ${LATEST_IMAGE} \\
+                        ${BUILD_CONTEXT}
+                """
+            }
+        }
+
+        stage('Run Tests') {
+            steps {
+                // Container-based smoke test against the built image.
+                //
+                // The agent runs inside its own container, so a published port
+                // (-p 9999:80) is only reachable on the docker *host* — curling
+                // localhost from the agent fails with "connection refused".
+                // Instead we attach the test container to the agent's own docker
+                // network and curl its IP on port 80. If the agent turns out to
+                // have no container network (host networking / bare host), we
+                // fall back to the published port, which is correct in that case.
+                sh """
+                    docker rm -f webapp-smoke > /dev/null 2>&1 || true
+
+                    AGENT_NET=\$(docker inspect -f '{{range \$n, \$c := .NetworkSettings.Networks}}{{\$n}}{{end}}' \$(hostname) 2>/dev/null || true)
+                    AGENT_NET=\${AGENT_NET%% *}
+
+                    if [ -n "\$AGENT_NET" ]; then
+                        docker run -d --name webapp-smoke --network "\$AGENT_NET" ${FULL_IMAGE}
+                        IP=\$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' webapp-smoke 2>/dev/null || true)
+                        URL="http://\$IP:80/"
+                    else
+                        docker run -d --name webapp-smoke -p 9999:80 ${FULL_IMAGE}
+                        URL="http://localhost:9999/"
+                    fi
+
+                    # nginx starts in well under a second; retry a few times anyway
+                    HTTP_CODE=000
+                    for i in 1 2 3 4; do
+                        HTTP_CODE=\$(curl -s -o /dev/null -w '%{http_code}' "\$URL" || echo 000)
+                        [ "\$HTTP_CODE" = "200" ] && break
+                        sleep 2
+                    done
+
+                    if [ "\$HTTP_CODE" != "200" ]; then
+                        docker logs --tail 30 webapp-smoke 2>&1 || true
+                        echo "Smoke test failed — got HTTP \$HTTP_CODE from \$URL"
+                        exit 1
+                    fi
+                    docker rm -f webapp-smoke > /dev/null 2>&1 || true
+                    echo "Smoke test passed (HTTP \$HTTP_CODE)"
+                """
+            }
+        }
+
+        stage('Push Image') {
+            steps {
+                // The registry is an ANONYMOUS, plain-HTTP (insecure) local registry,
+                // so no login is required. (The old `dockerhub-creds` Jenkins
+                // credential was never created — the pipeline used to die on it.)
+                // One requirement on the agent: /etc/docker/daemon.json must list the
+                // registry in insecure-registries (e.g. "192.168.86.104:5000"), or the
+                // push fails in ~0.1s with "server gave HTTP response to HTTPS client".
+                sh """
+                    # Fail fast with a clear message if the registry API is not
+                    # reachable — catches "pointed at the UI port" mistakes.
+                    REG_CODE=\$(curl -s -o /dev/null -w '%{http_code}' http://${DOCKER_REGISTRY}/v2/ || echo 000)
+                    if [ "\$REG_CODE" != "200" ] && [ "\$REG_CODE" != "401" ]; then
+                        echo "ERROR: registry ${DOCKER_REGISTRY} returned HTTP \$REG_CODE at /v2/."
+                        echo "  Is DOCKER_REGISTRY the registry API port (e.g. :5000), not the UI (:80)?"
+                        echo "  Is it in the agent's /etc/docker/daemon.json insecure-registries?"
+                        exit 1
+                    fi
+                    docker push ${FULL_IMAGE}
+                    docker push ${LATEST_IMAGE}
+                """
+            }
+        }
+
+        stage('Deploy') {
+            steps {
+                script {
+                    if (DEPLOY_TARGET == 'docker') {
+                        deployDocker()
+                    } else {
+                        deployK8s()
+                    }
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            cleanWs()
+        }
+        success {
+            echo "✅ ${APP_NAME} deployed via ${DEPLOY_TARGET} → ${env.FULL_IMAGE}"
+        }
+        failure {
+            echo "❌ Deployment of ${APP_NAME} failed${DEPLOY_TARGET == 'k8s' ? ' (rolled back to last good revision)' : ''}."
+        }
+    }
+}

@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title id="page-title">WebApp</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <h1 id="greeting">Hello, World!</h1>
+    <p id="subtitle">This site was dynamically deployed.</p>
+  </header>
+
+  <main>
+    <section class="card">
+      <h2>About This Build</h2>
+      <dl class="build-info" id="build-info">
+        <div class="row"><dt>Image</dt><dd id="bi-image">—</dd></div>
+        <div class="row"><dt>Build</dt><dd id="bi-build">—</dd></div>
+        <div class="row"><dt>Commit</dt><dd id="bi-commit" class="mono">—</dd></div>
+        <div class="row"><dt>Branch</dt><dd id="bi-branch">—</dd></div>
+        <div class="row"><dt>Built</dt><dd id="bi-built">—</dd></div>
+      </dl>
+    </section>
+
+    <section class="card card-center">
+      <h2>Current Time</h2>
+      <p id="clock-time" class="clock">--:--:--</p>
+      <p id="clock-date" class="clock-date">—</p>
+    </section>
+
+    <section class="card card-center">
+      <h2>Try It</h2>
+      <button id="click-me">Click Me</button>
+      <p id="click-count" class="click-count">Clicks: 0</p>
+    </section>
+  </main>
+
+  <footer>
+    <p id="footer-text">Powered by Docker &amp; Jenkins</p>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>

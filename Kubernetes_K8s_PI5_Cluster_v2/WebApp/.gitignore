@@ -1,0 +1,33 @@
+# Dependencies
+node_modules/
+.bower-cache/
+.bower-registry/
+.bower-packages/
+
+# Docker
+.docker/
+.volumes/
+
+# Env files with secrets (keep .env.example)
+.env
+.env.*.local
+env.deploy.local
+!*.example
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Jenkins artifacts
+jenkins-workspace/
+
+
+kubeconfig
+token
+token_GitHub

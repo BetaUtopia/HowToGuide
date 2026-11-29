@@ -1,0 +1,43 @@
+# ---------------------------------------------------------------------------
+# k8s/deployment.yaml — template rendered by Jenkins (Groovy) before apply
+# Placeholders: ${APP_NAME} ${NAMESPACE} ${IMAGE} ${REPLICAS}
+#               ${CONTAINER_PORT} ${CPU_LIMIT} ${MEM_LIMIT}
+# ---------------------------------------------------------------------------
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ${APP_NAME}
+  namespace: ${NAMESPACE}
+  labels:
+    app: ${APP_NAME}
+spec:
+  replicas: ${REPLICAS}
+  selector:
+    matchLabels:
+      app: ${APP_NAME}
+  template:
+    metadata:
+      labels:
+        app: ${APP_NAME}
+    spec:
+      containers:
+        - name: ${APP_NAME}
+          image: ${IMAGE}
+          ports:
+            - containerPort: ${CONTAINER_PORT}
+          resources:
+            limits:
+              cpu: ${CPU_LIMIT}
+              memory: ${MEM_LIMIT}
+          readinessProbe:
+            httpGet:
+              path: /
+              port: ${CONTAINER_PORT}
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /
+              port: ${CONTAINER_PORT}
+            initialDelaySeconds: 10
+            periodSeconds: 30

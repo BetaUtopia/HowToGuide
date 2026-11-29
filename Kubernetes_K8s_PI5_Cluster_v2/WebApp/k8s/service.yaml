@@ -1,0 +1,27 @@
+# ---------------------------------------------------------------------------
+# k8s/service.yaml — template rendered by Jenkins (Groovy) before apply
+# Placeholders: ${APP_NAME} ${NAMESPACE} ${CONTAINER_PORT} ${SERVICE_PORT}
+#               ${SERVICE_TYPE} ${NODE_PORT_LINE}
+#
+# SERVICE_TYPE: NodePort (default) or ClusterIP.
+#   • NodePort — app reachable at http://<any-node-ip>:<NODE_PORT>
+#     (NODE_PORT_LINE renders "nodePort: <port>" so it is fixed, not random)
+#   • ClusterIP — cluster-internal only (NODE_PORT_LINE is left empty,
+#     since nodePort is meaningless for ClusterIP services)
+# Add an Ingress in this directory if you need external routing.
+# ---------------------------------------------------------------------------
+apiVersion: v1
+kind: Service
+metadata:
+  name: ${APP_NAME}
+  namespace: ${NAMESPACE}
+  labels:
+    app: ${APP_NAME}
+spec:
+  type: ${SERVICE_TYPE}
+  selector:
+    app: ${APP_NAME}
+  ports:
+    - port: ${SERVICE_PORT}
+      targetPort: ${CONTAINER_PORT}
+${NODE_PORT_LINE}
